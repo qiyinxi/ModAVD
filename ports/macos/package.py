@@ -23,6 +23,7 @@ import time
 import types
 import uuid
 import zipfile
+from xml.parsers.expat import ExpatError
 
 ROOT = Path(__file__).resolve().parents[2]
 RESERVE = 20 * 1024**3
@@ -30,6 +31,8 @@ MARKER = ".modavd-macos-package.json"
 MANIFEST = "PACKAGE-MANIFEST.json"
 SDK_CATALOGUE = "provenance/runtime/sdk-catalogue.json"
 PLATFORM = "macos-arm64"
+QEMU = ("qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless")
+HVF = "com.apple.security.hypervisor"
 PROGRAM_DIRS = ("sdk/emulator", "tools", "ModAVD.app", "provenance", "licenses")
 LEGACY_DIRS = ("sdk", "tools", "ModAVD.app", "components", "provenance", "licenses")
 INVENTORY_SCHEMA = 3
@@ -182,13 +185,13 @@ def signature_xattrs(path):
     return result
 
 
-def arm64_executable(path):
-    if path.is_symlink() or not path.is_file() or not path.stat().st_mode & 0o111 or not macho(path):
+def require_executable_file(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_mode & 0o111:
         fail(f"Missing real ARM64 executable: {path}")
 
 
-def macho(path):
-    """Identify supported Mach-O files and reject unsupported native formats."""
+def macho_format(path):
+    """Classify the header before asking lipo to resolve a universal binary."""
     with path.open("rb") as source:
         header = source.read(32)
     magic = header[:4]
@@ -198,11 +201,16 @@ def macho(path):
         endian = "<" if magic == b"\xcf\xfa\xed\xfe" else ">"
         if len(header) < 32 or struct.unpack_from(endian + "I", header, 4)[0] != 0x0100000C:
             fail(f"Mach-O lacks ARM64 code or has an invalid header: {path}")
-        return True
+        return "thin"
     if magic in (b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca", b"\xbe\xba\xfe\xca"):
         fail(f"Unsupported fat Mach-O format: {path}")
-    if magic != b"\xca\xfe\xba\xbe":
-        return False
+    return "fat" if magic == b"\xca\xfe\xba\xbe" else None
+
+
+def macho(path):
+    kind = macho_format(path)
+    if kind != "fat":
+        return kind == "thin"
     result = subprocess.run(["/usr/bin/lipo", "-archs", str(path)], capture_output=True, timeout=30)
     if result.returncode == 0:
         if not any(arch == b"arm64" or arch.partition(b".")[0] == b"arm64e" for arch in result.stdout.split()):
@@ -213,6 +221,48 @@ def macho(path):
         if kind.stdout.startswith(b"compiled Java class data,"):
             return False
     fail(f"Invalid fat Mach-O header: {path}")
+
+
+def arm64_executable(path):
+    require_executable_file(path)
+    if not macho(path):
+        fail(f"Missing real ARM64 executable: {path}")
+
+
+def verify_hypervisor_slice(path, name, arch):
+    result = subprocess.run(["/usr/bin/codesign", "--display", "--arch", arch,
+                             "--entitlements", "-", "--xml", path], capture_output=True, timeout=30)
+    if result.returncode != 0 or b"invalid entitlements blob" in result.stderr:
+        detail = result.stderr[:8192].decode(errors="replace").strip()
+        fail(f"Cannot inspect {arch.upper()} signing entitlements for {name}: {detail}")
+    try:
+        values = plistlib.loads(result.stdout) if result.stdout else {}
+    except (plistlib.InvalidFileException, ValueError, ExpatError):
+        fail(f"Cannot decode {arch.upper()} signing entitlements for {name}")
+    if not isinstance(values, dict) or values.get(HVF) is not True:
+        fail(f"Missing {arch.upper()} {HVF} entitlement on {name}")
+
+
+def verify_hypervisor(emulator):
+    """Check both QEMUs. Each Apple Silicon slice carries its own entitlements."""
+    if sys.platform != "darwin":
+        fail("Signature verification requires macOS")
+    for name in QEMU:
+        path = emulator / name
+        # QEMU requires an explicit arm64 slice. Read the architecture list once,
+        # including for thin binaries, where the Mach-O CPU family alone is insufficient.
+        require_executable_file(path)
+        if not macho_format(path):
+            fail(f"QEMU is not a Mach-O executable: {name}")
+        result = subprocess.run(["/usr/bin/lipo", "-archs", path], capture_output=True, timeout=30)
+        if result.returncode:
+            fail(f"Cannot list QEMU architectures for {name}: {result.stderr[:8192].decode(errors='replace').strip()}")
+        arches = result.stdout.split()
+        if b"arm64" not in arches:
+            fail(f"Missing required ARM64 slice on {name}")
+        verify_hypervisor_slice(path, name, "arm64")
+        if any(arch.partition(b".")[0] == b"arm64e" for arch in arches):
+            verify_hypervisor_slice(path, name, "arm64e")
 
 
 def verify_signatures(directory, bundle=False):
@@ -303,8 +353,9 @@ def validate_inputs(args):
             fail(f"Input is not a real directory: {directory}")
     builder = manager_module()
     version, build_id = builder.package_identity(args.version, args.build)
-    for name in ("emulator", "qemu-img", "qemu/darwin-aarch64/qemu-system-aarch64", "qemu/darwin-aarch64/qemu-system-aarch64-headless"):
+    for name in ("emulator", "qemu-img"):
         arm64_executable(emulator / name)
+    verify_hypervisor(emulator)
     props = properties(emulator / "source.properties")
     if args.profile == "official-validation":
         if props.get("Pkg.BuildId") != "16740729" or props.get("Pkg.Revision") not in ("37.2.13", "37.2.13.0"):
@@ -312,7 +363,7 @@ def validate_inputs(args):
     else:
         if props.get("Pkg.BuildId") != builder.core_build_id(build_id) or not props.get("Pkg.Revision"):
             fail("Custom core BuildId must already match --build; it is never rewritten")
-        headless = emulator / "qemu/darwin-aarch64/qemu-system-aarch64-headless"
+        headless = emulator / QEMU[1]
         if not contains(headless, b"free-page-reporting"):
             fail("Custom core lacks the free-page-reporting capability marker")
         if args.core_receipt is None:
@@ -509,6 +560,7 @@ def verify(output):
     if inventory(output, legacy=legacy, include_components=include_components) != files:
         fail("Package payload differs from its inventory")
     verify_signatures(output / "sdk/emulator", bundle=manifest.get("profile") == "custom")
+    verify_hypervisor(output / "sdk/emulator")
     verify_signatures(output / "ModAVD.app", bundle=True)
     verify_signatures(output / "tools")
     if legacy:
